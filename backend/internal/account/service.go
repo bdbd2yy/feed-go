@@ -16,18 +16,22 @@ import (
 	"gorm.io/gorm"
 )
 
+const refreshTokenLifetime = 7 * 24 * time.Hour
+
 type AccountService struct {
 	accountRepository *AccountRepository
 	cache             *rediscache.Client
+	now               func() time.Time
 }
 
 var (
+	ErrInvalidRefreshToken = errors.New("invalid or expired refresh token")
 	ErrUsernameTaken       = errors.New("username already exists")
 	ErrNewUsernameRequired = errors.New("new_username is required")
 )
 
 func NewAccountService(accountRepository *AccountRepository, cache *rediscache.Client) *AccountService {
-	return &AccountService{accountRepository: accountRepository, cache: cache}
+	return &AccountService{accountRepository: accountRepository, cache: cache, now: time.Now}
 }
 
 // CreateAccount 注册账户：先将明文密码转为 bcrypt 哈希，再保存账户。
@@ -140,25 +144,38 @@ func (as *AccountService) Login(ctx context.Context, username, password string) 
 		return "", "", err
 	}
 	// 先持久化本次令牌，作为该账户当前会话的有效凭据。
-	if err := as.accountRepository.Login(ctx, account.ID, accessToken, refreshToken); err != nil {
+	expiresAt := as.now().Add(refreshTokenLifetime).Truncate(time.Millisecond)
+	if err := as.accountRepository.Login(ctx, account.ID, accessToken, refreshToken, expiresAt); err != nil {
 		return "", "", err
 	}
-	// 缓存账户到令牌的映射，以及刷新令牌到账户 ID 的反向映射；缓存写入是尽力而为。
-	if as.cache != nil {
-		cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		defer cancel()
-
-		if err := as.cache.SetBytes(cacheCtx, as.cache.Key("account:%d", account.ID), []byte(accessToken), 24*time.Hour); err != nil {
-			log.Printf("failed to set cache: %v", err)
-		}
-		if err := as.cache.SetBytes(cacheCtx, as.cache.Key("account:%d:refresh", account.ID), []byte(refreshToken), 7*24*time.Hour); err != nil {
-			log.Printf("failed to set refresh cache: %v", err)
-		}
-		if err := as.cache.SetBytes(cacheCtx, as.cache.Key("refresh:%s", refreshToken), []byte(strconv.FormatUint(uint64(account.ID), 10)), 7*24*time.Hour); err != nil {
-			log.Printf("failed to set refresh lookup: %v", err)
-		}
-	}
+	as.cacheSession(ctx, account.ID, accessToken, refreshToken, expiresAt)
 	return accessToken, refreshToken, nil
+}
+
+// cacheSession 在数据库提交后尽力写入双令牌缓存；刷新映射的 TTL 取持久化期限的剩余时间。
+func (as *AccountService) cacheSession(ctx context.Context, accountID uint, accessToken, refreshToken string, expiresAt time.Time) {
+	if as.cache == nil {
+		return
+	}
+	cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := as.cache.SetBytes(cacheCtx, as.cache.Key("account:%d", accountID), []byte(accessToken), 24*time.Hour); err != nil {
+		log.Printf("failed to set cache: %v", err)
+	}
+	ttl := expiresAt.Sub(as.now())
+	if ttl <= 0 {
+		return
+	}
+	if err := as.cache.SetBytes(cacheCtx, as.cache.Key("account:%d:refresh", accountID), []byte(refreshToken), ttl); err != nil {
+		log.Printf("failed to set refresh cache: %v", err)
+	}
+	ttl = expiresAt.Sub(as.now())
+	if ttl <= 0 {
+		return
+	}
+	if err := as.cache.SetBytes(cacheCtx, as.cache.Key("refresh:%s", refreshToken), []byte(strconv.FormatUint(uint64(accountID), 10)), ttl); err != nil {
+		log.Printf("failed to set refresh lookup: %v", err)
+	}
 }
 
 // Logout 清理账户当前访问令牌、刷新令牌及相应缓存。
@@ -166,10 +183,6 @@ func (as *AccountService) Logout(ctx context.Context, accountID uint) error {
 	account, err := as.FindByID(ctx, accountID)
 	if err != nil {
 		return err
-	}
-	// 按当前实现，没有访问令牌时直接视为已退出。
-	if account.Token == "" {
-		return nil
 	}
 	// 删除两类会话缓存和刷新令牌反查项，最后由仓储清空数据库令牌。
 	if as.cache != nil {
@@ -196,11 +209,6 @@ func (as *AccountService) UpdateAvatar(ctx context.Context, accountID uint, avat
 	return as.accountRepository.UpdateAvatar(ctx, accountID, avatarURL)
 }
 
-// FindAll 读取全部账户；当前用于刷新令牌缓存未命中时的数据库兜底。
-func (as *AccountService) FindAll(ctx context.Context) ([]*Account, error) {
-	return as.accountRepository.FindAll(ctx)
-}
-
 // UpdateProfile 仅更新请求中非空的资料字段，不将未提供字段覆盖为空。
 func (as *AccountService) UpdateProfile(ctx context.Context, accountID uint, req *UpdateProfileRequest) error {
 	// 先按原始字符串是否非空判断，再去掉两端空白；空字符串跳过，纯空白会被更新为空。
@@ -217,53 +225,54 @@ func (as *AccountService) UpdateProfile(ctx context.Context, accountID uint, req
 	return as.accountRepository.UpdateFields(ctx, accountID, updates)
 }
 
-// RefreshAccessToken 根据当前保存的刷新令牌签发新访问令牌，不轮换刷新令牌。
+// canRefresh 以数据库保存的当前期限为准，等于期限或旧记录为 NULL 均拒绝。
+func (a *Account) canRefresh(refreshToken string, now time.Time) bool {
+	return refreshToken != "" && a.RefreshToken == refreshToken &&
+		a.RefreshTokenExpiresAt != nil && a.RefreshTokenExpiresAt.After(now)
+}
+
+// RefreshAccessToken 签发新访问令牌，并将原刷新凭证续期七天，不轮换凭证。
 func (as *AccountService) RefreshAccessToken(ctx context.Context, refreshToken string) (string, uint, string, error) {
 	if refreshToken == "" {
-		return "", 0, "", errors.New("refresh token is empty")
+		return "", 0, "", ErrInvalidRefreshToken
 	}
-	// 先用 Redis 反向映射快速定位账户；还要核对数据库中的当前刷新令牌，不能只信缓存。
+	var account *Account
+	// Redis 只加速定位账户；所有路径统一校验持久化凭证和期限。
 	if as.cache != nil {
 		cacheCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		defer cancel()
 		b, err := as.cache.GetBytes(cacheCtx, as.cache.Key("refresh:%s", refreshToken))
+		cancel()
 		if err == nil {
-			idStr := string(b)
-			id, parseErr := strconv.ParseUint(idStr, 10, 64)
-			if parseErr == nil {
-				account, err := as.FindByID(ctx, uint(id))
-				if err == nil && account != nil && account.RefreshToken == refreshToken {
-					newToken, err := auth.GenerateToken(account.ID, account.Username)
-					if err != nil {
-						return "", 0, "", err
-					}
-					if err := as.accountRepository.UpdateToken(ctx, account.ID, newToken); err != nil {
-						return "", 0, "", err
-					}
-					if err := as.cache.SetBytes(cacheCtx, as.cache.Key("account:%d", account.ID), []byte(newToken), 24*time.Hour); err != nil {
-						log.Printf("failed to set cache: %v", err)
-					}
-					return newToken, account.ID, account.Username, nil
+			if id, err := strconv.ParseUint(string(b), 10, 64); err == nil {
+				cached, err := as.FindByID(ctx, uint(id))
+				if err == nil && cached.RefreshToken == refreshToken {
+					account = cached
 				}
 			}
 		}
 	}
-	// 缓存未命中或核对失败时遍历数据库账户做精确匹配；当前路径不是按刷新令牌索引查询。
-	accounts, err := as.FindAll(ctx)
+	if account == nil {
+		var err error
+		account, err = as.accountRepository.FindByRefreshToken(ctx, refreshToken)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				err = ErrInvalidRefreshToken
+			}
+			return "", 0, "", err
+		}
+	}
+	if !account.canRefresh(refreshToken, as.now()) {
+		return "", 0, "", ErrInvalidRefreshToken
+	}
+	newToken, err := auth.GenerateToken(account.ID, account.Username)
 	if err != nil {
 		return "", 0, "", err
 	}
-	for _, acc := range accounts {
-		if acc.RefreshToken == refreshToken {
-			newToken, err := auth.GenerateToken(acc.ID, acc.Username)
-			if err != nil {
-				return "", 0, "", err
-			}
-			if err := as.accountRepository.UpdateToken(ctx, acc.ID, newToken); err != nil {
-				return "", 0, "", err
-			}
-			return newToken, acc.ID, acc.Username, nil
-		}
+	// 行锁事务在写入前重新检查凭证和期限，再原子更新访问令牌与刷新期限。
+	expiresAt, err := as.accountRepository.RefreshToken(ctx, account.ID, refreshToken, newToken)
+	if err != nil {
+		return "", 0, "", err
 	}
-	return "", 0, "", errors.New("invalid refresh token")
+	as.cacheSession(ctx, account.ID, newToken, refreshToken, expiresAt)
+	return newToken, account.ID, account.Username, nil
 }

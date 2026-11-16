@@ -1,14 +1,17 @@
 package account
 
-// Account 账户持久化模型；密码和令牌不会序列化到接口响应。
+import "time"
+
+// Account 账户持久化模型；密码、令牌和刷新期限不会序列化到接口响应。
 type Account struct {
-	ID           uint   `gorm:"primaryKey" json:"id"`                          // 账户唯一 ID
-	Username     string `gorm:"unique" json:"username"`                        // 唯一用户名，用于登录、展示以及评论中的 @ 提及
-	Password     string `json:"-"`                                             // 注册时接收明文，入库前由 service 转为 bcrypt 哈希
-	Token        string `json:"-"`                                             // 当前保存的访问令牌，用于校验登录会话
-	RefreshToken string `json:"-"`                                             // 当前保存的刷新令牌，用于换取新的访问令牌
-	AvatarURL    string `gorm:"type:varchar(512)" json:"avatar_url,omitempty"` // 头像图片的访问地址
-	Bio          string `gorm:"type:varchar(255)" json:"bio,omitempty"`        // 个人简介
+	ID                    uint       `gorm:"primaryKey" json:"id"`                          // 账户唯一 ID
+	Username              string     `gorm:"unique" json:"username"`                        // 唯一用户名，用于登录、展示以及评论中的 @ 提及
+	Password              string     `json:"-"`                                             // 注册时接收明文，入库前由 service 转为 bcrypt 哈希
+	Token                 string     `json:"-"`                                             // 当前保存的访问令牌，用于校验登录会话
+	RefreshToken          string     `json:"-"`                                             // 当前保存的刷新令牌，用于换取新的访问令牌
+	RefreshTokenExpiresAt *time.Time `json:"-"`                                             // 登录或上次成功刷新起七天的期限；NULL 时禁止刷新
+	AvatarURL             string     `gorm:"type:varchar(512)" json:"avatar_url,omitempty"` // 头像图片的访问地址
+	Bio                   string     `gorm:"type:varchar(255)" json:"bio,omitempty"`        // 个人简介
 }
 
 // CreateAccountRequest 注册请求。
