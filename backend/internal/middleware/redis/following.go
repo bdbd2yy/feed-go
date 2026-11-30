@@ -15,6 +15,24 @@ func FollowingMember(at time.Time, id uint) string {
 	return fmt.Sprintf("%s:%020d", at.UTC().Format("20060102150405.000000000"), id)
 }
 
+// FollowingIndexPage reads a bounded page from an equal-score index. The
+// optional boundary is a FollowingMember and need not exist in this source.
+func (c *Client) FollowingIndexPage(ctx context.Context, key, before string, limit int) ([]string, error) {
+	if c == nil || c.rdb == nil {
+		return nil, errors.New("redis client not initialized")
+	}
+	if limit <= 0 {
+		return nil, errors.New("invalid following page limit")
+	}
+	max := "+"
+	if before != "" {
+		max = "(" + before
+	}
+	return c.rdb.ZRangeArgs(ctx, goredis.ZRangeArgs{
+		Key: key, Start: "-", Stop: max, ByLex: true, Rev: true, Count: int64(limit),
+	}).Result()
+}
+
 const appendFollowingLua = `
 do
  if redis.call('EXISTS', KEYS[2]) == 1 then

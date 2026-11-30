@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -42,6 +43,39 @@ func TestFollowingIndexOrderingAndBounds(t *testing.T) {
 	}
 	if err := c.AppendFollowingIndex(ctx, "outbox", entries[0], 0, time.Hour, false); err == nil {
 		t.Fatal("zero capacity accepted")
+	}
+}
+
+func TestFollowingIndexPage(t *testing.T) {
+	mr := miniredis.RunT(t)
+	raw := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	defer raw.Close()
+	c := NewClient(raw, "")
+	ctx := context.Background()
+	at := time.Date(2026, 1, 1, 0, 0, 0, 123456000, time.UTC)
+	newer := FollowingMember(at.Add(time.Microsecond), 1)
+	members := []goredis.Z{{Member: newer}}
+	for id := uint(2); id < 2000; id += 2 {
+		members = append(members, goredis.Z{Member: FollowingMember(at, id)})
+	}
+	if err := c.ZAdd(ctx, "inbox", members...); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, before string
+		want         []string
+	}{
+		{"first page", "", []string{newer, FollowingMember(at, 1998)}},
+		{"exclusive same-time cursor", FollowingMember(at, 1000), []string{FollowingMember(at, 998), FollowingMember(at, 996)}},
+		{"cursor from another source", FollowingMember(at, 1001), []string{FollowingMember(at, 1000), FollowingMember(at, 998)}},
+		{"cutoff before oldest candidate", FollowingMember(at, 2), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := c.FollowingIndexPage(ctx, "inbox", tc.before, 2)
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("got %v, want %v, err = %v", got, tc.want, err)
+			}
+		})
 	}
 }
 

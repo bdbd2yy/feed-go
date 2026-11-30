@@ -43,12 +43,16 @@ func (f *FeedService) cachedFollowingSource(ctx context.Context, key string, aut
 	if err != nil || string(scope) != fmt.Sprint(authors) {
 		return nil, false
 	}
-	members, err := f.rediscache.ZRevRange(cacheCtx, key, 0, 999)
-	if err != nil {
+	var beforeMember string
+	if cursor != nil {
+		beforeMember = rediscache.FollowingMember(cursor.Time, cursor.ID)
+	}
+	members, err := f.rediscache.FollowingIndexPage(cacheCtx, key, beforeMember, n)
+	if err != nil || len(members) != n {
 		return nil, false
 	}
-	ids := []uint{}
-	entries := []FollowingCursor{}
+	ids := make([]uint, 0, n)
+	entries := make([]FollowingCursor, 0, n)
 	for _, member := range members {
 		parts := strings.Split(member, ":")
 		if len(parts) != 2 {
@@ -64,16 +68,10 @@ func (f *FeedService) cachedFollowingSource(ctx context.Context, key string, aut
 		}
 		entry := FollowingCursor{Time: at, ID: uint(id)}
 		if cursor != nil && !followingNewer(*cursor, entry) {
-			continue
+			return nil, false
 		}
 		ids = append(ids, entry.ID)
 		entries = append(entries, entry)
-		if len(ids) == n {
-			break
-		}
-	}
-	if len(ids) < n {
-		return nil, false
 	}
 	rows, err := f.repo.GetByIDs(ctx, ids)
 	if err != nil {
