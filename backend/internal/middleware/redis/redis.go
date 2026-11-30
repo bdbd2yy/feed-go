@@ -79,14 +79,6 @@ func (c *Client) Lock(ctx context.Context, key string, ttl time.Duration) (token
 	return token, ok, err
 }
 
-var unlockScript = redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("DEL", KEYS[1])
-else
-  return 0
-end
-`)
-
 var incrementWithExpireScript = redis.NewScript(`
 local count = redis.call("INCR", KEYS[1])
 if count == 1 then
@@ -99,8 +91,7 @@ func (c *Client) Unlock(ctx context.Context, key string, token string) error {
 	if c == nil || c.rdb == nil {
 		return nil
 	}
-	_, err := unlockScript.Run(ctx, c.rdb, []string{key}, token).Result()
-	return err
+	return c.DeleteIfValue(ctx, key, token)
 }
 
 func (c *Client) IncrementWithExpire(ctx context.Context, key string, expire time.Duration) (int64, error) {

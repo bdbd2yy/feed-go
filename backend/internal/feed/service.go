@@ -88,6 +88,9 @@ func (f *FeedService) GetVideoByIDs(ctx context.Context, videoIDs []uint) ([]*vi
 				id := missedL1[i]
 				if res != nil {
 					if str, ok := res.(string); ok {
+						if str == video.EmptyEntityMarker {
+							continue
+						}
 						var v video.Video
 						if err := json.Unmarshal([]byte(str), &v); err == nil {
 							videoMap[id] = &v
@@ -125,8 +128,15 @@ func (f *FeedService) GetVideoByIDs(ctx context.Context, videoIDs []uint) ([]*vi
 			v, err, _ := f.requestGroup.Do(sfKey, func() (interface{}, error) {
 				videoList, err := f.repo.GetByIDs(ctx, []uint{videoID})
 
-				if err != nil || len(videoList) == 0 {
+				if err != nil {
 					return nil, err
+				}
+				if len(videoList) == 0 {
+					setCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+					defer cancel()
+					key := f.rediscache.Key("video:entity:%d", videoID)
+					_ = f.rediscache.SetBytesNX(setCtx, key, []byte(video.EmptyEntityMarker), video.EmptyEntityTTL)
+					return nil, nil
 				}
 
 				// 复制实体后回填公共缓存；此处不能缓存查看者相关的 is_liked。

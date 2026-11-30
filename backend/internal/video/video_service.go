@@ -22,6 +22,12 @@ type VideoService struct {
 	popularityMQ *rabbitmq.PopularityMQ
 }
 
+const (
+	// EmptyEntityMarker is the Redis value for an ID confirmed absent from MySQL.
+	EmptyEntityMarker = "EMPTY_DB"
+	EmptyEntityTTL    = 30 * time.Second
+)
+
 func NewVideoService(repo *VideoRepository, cache *rediscache.Client, popularityMQ *rabbitmq.PopularityMQ) *VideoService {
 	return &VideoService{repo: repo, cache: cache, cacheTTL: 5 * time.Minute, popularityMQ: popularityMQ}
 }
@@ -78,8 +84,15 @@ func (vs *VideoService) Publish(ctx context.Context, video *Video) error {
 		}
 		return nil
 	})
-	return err
-
+	if err != nil {
+		return err
+	}
+	if vs.cache != nil {
+		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 50*time.Millisecond)
+		defer cancel()
+		_ = vs.cache.DeleteIfValue(opCtx, vs.cache.Key("video:entity:%d", video.ID), EmptyEntityMarker)
+	}
+	return nil
 }
 
 // Delete 只允许视频作者删除作品，成功后清理共享 Redis 实体缓存。
@@ -120,19 +133,22 @@ func (vs *VideoService) GetDetail(ctx context.Context, id uint) (*Video, error) 
 	cacheKey := vs.cache.Key("video:entity:%d", id)
 
 	// 每次缓存操作限制为 50ms；读失败或 JSON 损坏按未命中处理。
-	getCached := func() (*Video, bool) {
+	getCached := func() (*Video, error) {
 		opCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 		defer cancel()
 
 		b, err := vs.cache.GetBytes(opCtx, cacheKey)
 		if err != nil {
-			return nil, false
+			return nil, err
+		}
+		if string(b) == EmptyEntityMarker {
+			return nil, gorm.ErrRecordNotFound
 		}
 		var cached Video
 		if err := json.Unmarshal(b, &cached); err != nil {
-			return nil, false
+			return nil, err
 		}
-		return &cached, true
+		return &cached, nil
 	}
 
 	setCached := func(video *Video) {
@@ -145,19 +161,24 @@ func (vs *VideoService) GetDetail(ctx context.Context, id uint) (*Video, error) 
 		_ = vs.cache.SetBytes(opCtx, cacheKey, b, vs.cacheTTL)
 	}
 
-	if vs.cache != nil {
-		if v, ok := getCached(); ok {
-			return v, nil
-		}
-
-		opCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		b, err := vs.cache.GetBytes(opCtx, cacheKey)
-		cancel()
-		if err == nil {
-			var cached Video
-			if err := json.Unmarshal(b, &cached); err == nil {
-				return &cached, nil
+	loadFromDB := func() (*Video, error) {
+		video, err := vs.repo.GetByID(ctx, id)
+		if vs.cache != nil {
+			switch {
+			case err == nil:
+				setCached(video)
+			case errors.Is(err, gorm.ErrRecordNotFound):
+				opCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+				defer cancel()
+				_ = vs.cache.SetBytesNX(opCtx, cacheKey, []byte(EmptyEntityMarker), EmptyEntityTTL)
 			}
+		}
+		return video, err
+	}
+
+	if vs.cache != nil {
+		if v, err := getCached(); err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+			return v, err
 		} else if rediscache.IsMiss(err) {
 			// 锁只用于协调缓存回填，不用于业务授权；租约为 2 秒，解锁需匹配令牌。
 			lockKey := "lock:" + cacheKey
@@ -170,16 +191,11 @@ func (vs *VideoService) GetDetail(ctx context.Context, id uint) (*Video, error) 
 			if lockErr == nil && locked {
 				defer func() { _ = vs.cache.Unlock(context.Background(), lockKey, token) }()
 
-				if v, ok := getCached(); ok {
-					return v, nil
+				if v, err := getCached(); err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+					return v, err
 				}
 
-				video, err := vs.repo.GetByID(ctx, id)
-				if err != nil {
-					return nil, err
-				}
-				setCached(video)
-				return video, nil
+				return loadFromDB()
 			}
 
 			// 没拿到锁：等待别人回填缓存
@@ -189,22 +205,15 @@ func (vs *VideoService) GetDetail(ctx context.Context, id uint) (*Video, error) 
 					return nil, ctx.Err()
 				case <-time.After(20 * time.Millisecond):
 				}
-				if v, ok := getCached(); ok {
-					return v, nil
+				if v, err := getCached(); err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+					return v, err
 				}
 			}
 		}
 	}
 
 	// 缓存不可用或短暂等待后仍未命中，直接查数据库保证可读性。
-	video, err := vs.repo.GetByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if vs.cache != nil {
-		setCached(video)
-	}
-	return video, nil
+	return loadFromDB()
 }
 
 // UpdateLikesCount 按绝对值覆盖点赞总数；与点赞动作中的 +1/-1 更新不同。
