@@ -7,7 +7,6 @@ import (
 	mqrabbit "feedsystem_video_go/internal/middleware/rabbitmq"
 	rediscache "feedsystem_video_go/internal/middleware/redis"
 	"feedsystem_video_go/internal/observability"
-	"feedsystem_video_go/internal/social"
 	"feedsystem_video_go/internal/video"
 	"feedsystem_video_go/internal/worker"
 	"log"
@@ -23,10 +22,6 @@ import (
 )
 
 const (
-	socialExchange   = "social.events"
-	socialQueue      = "social.events"
-	socialBindingKey = "social.*"
-
 	likeExchange   = "like.events"
 	likeQueue      = "like.events"
 	likeBindingKey = "like.*"
@@ -148,9 +143,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to open topology channel: %v", err)
 	}
-	if err := declareSocialTopology(topoCh); err != nil {
-		log.Fatalf("Failed to declare social topology: %v", err)
-	}
 	if err := declareLikeTopology(topoCh); err != nil {
 		log.Fatalf("Failed to declare like topology: %v", err)
 	}
@@ -165,7 +157,6 @@ func main() {
 	topoCh.Close()
 
 	// 准备 repo
-	socialRepo := social.NewSocialRepository(sqlDB)
 	videoRepo := video.NewVideoRepository(sqlDB)
 	likeRepo := video.NewLikeRepository(sqlDB)
 	commentRepo := video.NewCommentRepository(sqlDB)
@@ -186,9 +177,6 @@ func main() {
 	}
 
 	// 每个 Worker 独立 Channel + 自动重连
-	go runWorkerWithRetry(ctx, "SocialWorker", conn, func(ch *amqp.Channel) error {
-		return worker.NewSocialWorker(ch, socialRepo, socialQueue).Run(ctx)
-	})
 	go runWorkerWithRetry(ctx, "LikeWorker", conn, func(ch *amqp.Channel) error {
 		return worker.NewLikeWorker(ch, cache, likeRepo, videoRepo, likeQueue).Run(ctx)
 	})
@@ -206,43 +194,6 @@ func main() {
 	log.Printf("Worker shutting down...")
 	time.Sleep(2 * time.Second) // 等待正在处理的消息完成
 	log.Printf("Worker stopped")
-}
-
-func declareSocialTopology(ch *amqp.Channel) error {
-	if err := ch.ExchangeDeclare(
-		socialExchange,
-		"topic",
-		true,
-		false,
-		false,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-
-	q, err := ch.QueueDeclare(
-		socialQueue,
-		true,
-		false,
-		false,
-		false,
-		amqp.Table{"x-dead-letter-exchange": mqrabbit.DLXExchange},
-	)
-	if err != nil {
-		return err
-	}
-
-	if err := ch.QueueBind(
-		q.Name,
-		socialBindingKey,
-		socialExchange,
-		false,
-		nil,
-	); err != nil {
-		return err
-	}
-	return nil
 }
 
 func declarePopularityTopology(ch *amqp.Channel) error {

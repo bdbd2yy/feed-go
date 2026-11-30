@@ -2,6 +2,7 @@ package social
 
 import (
 	"context"
+	"errors"
 	"feedsystem_video_go/internal/account"
 
 	"gorm.io/gorm"
@@ -16,13 +17,36 @@ func NewSocialRepository(db *gorm.DB) *SocialRepository {
 }
 
 func (r *SocialRepository) Follow(ctx context.Context, social *Social) error {
-	return r.db.WithContext(ctx).Create(social).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(social).Error; err != nil {
+			return err
+		}
+		return changeFollowerCount(tx, social.VloggerID, 1)
+	})
 }
 
 func (r *SocialRepository) Unfollow(ctx context.Context, social *Social) error {
-	return r.db.WithContext(ctx).
-		Where("follower_id = ? AND vlogger_id = ?", social.FollowerID, social.VloggerID).
-		Delete(&Social{}).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Where("follower_id = ? AND vlogger_id = ?", social.FollowerID, social.VloggerID).
+			Delete(&Social{})
+		if result.Error != nil || result.RowsAffected == 0 {
+			return result.Error
+		}
+		return changeFollowerCount(tx, social.VloggerID, -1)
+	})
+}
+
+func changeFollowerCount(tx *gorm.DB, accountID uint, delta int64) error {
+	result := tx.Model(&account.Account{}).
+		Where("id = ? AND follower_count + ? >= 0", accountID, delta).
+		UpdateColumn("follower_count", gorm.Expr("follower_count + ?", delta))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("could not update follower count")
+	}
+	return nil
 }
 
 func (r *SocialRepository) GetAllFollowers(ctx context.Context, VloggerID uint) ([]*account.Account, error) {
@@ -93,11 +117,9 @@ func (r *SocialRepository) IsFollowed(ctx context.Context, social *Social) (bool
 }
 
 func (r *SocialRepository) CountFollowers(ctx context.Context, vloggerID uint) (int64, error) {
-	var count int64
-	if err := r.db.WithContext(ctx).Model(&Social{}).Where("vlogger_id = ?", vloggerID).Count(&count).Error; err != nil {
-		return 0, err
-	}
-	return count, nil
+	var author account.Account
+	err := r.db.WithContext(ctx).Select("follower_count").First(&author, vloggerID).Error
+	return author.FollowerCount, err
 }
 
 func (r *SocialRepository) CountVloggers(ctx context.Context, followerID uint) (int64, error) {

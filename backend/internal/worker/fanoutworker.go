@@ -28,9 +28,7 @@ func (r fanoutDB) video(ctx context.Context, id uint) (*video.Video, error) {
 	return &v, err
 }
 func (r fanoutDB) followerCount(ctx context.Context, author uint) (int64, error) {
-	var n int64
-	err := r.db.WithContext(ctx).Model(&social.Social{}).Where("vlogger_id = ?", author).Count(&n).Error
-	return n, err
+	return social.NewSocialRepository(r.db).CountFollowers(ctx, author)
 }
 func (r fanoutDB) followersAfter(ctx context.Context, author, after uint, limit int) ([]uint, error) {
 	var ids []uint

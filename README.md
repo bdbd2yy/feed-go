@@ -165,6 +165,10 @@ GitHub Actions 配置位于 `.github/workflows/ci.yml`，在 Pull Request 以及
 | POST | `/getAllVloggers` | JWT | 关注列表（含关注数） |
 | POST | `/getCounts` | JWT | 粉丝/关注计数 |
 
+关注和取关在 API 内同步提交 MySQL 事务，更新 `socials` 关系与被关注账号的 `accounts.follower_count`。关注提交后发布 RabbitMQ 通知，发布失败只记日志。关注流从账号行读取粉丝数判断大 V。个人关注数仍按关注关系查询。
+
+从旧版本升级时，先停止旧版 API 和独立 Worker，再启动新版 API。启动迁移会新增粉丝数字段并从已有关注关系回填；旧进程同时写入会绕过计数事务。旧版 RabbitMQ 的 `social.events` **队列**已退役，确认旧 Worker 停止后可清理该队列，保留同名交换机与 `notification.social` 队列。
+
 ### Feed `/feed`
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|

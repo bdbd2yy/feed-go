@@ -13,12 +13,9 @@ type SocialMQ struct {
 }
 
 const (
-	socialExchange   = "social.events"
-	socialQueue      = "social.events"
-	socialBindingKey = "social.*"
-
-	socialFollowRK   = "social.follow"
-	socialUnfollowRK = "social.unfollow"
+	socialExchange = "social.events"
+	socialQueue    = "notification.social"
+	socialFollowRK = "social.follow"
 )
 
 type SocialEvent struct {
@@ -37,7 +34,7 @@ func NewSocialMQ(base *RabbitMQ) (*SocialMQ, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := DeclareTopic(ch, socialExchange, socialQueue, socialBindingKey); err != nil {
+	if err := DeclareTopic(ch, socialExchange, socialQueue, socialFollowRK); err != nil {
 		ch.Close()
 		return nil, err
 	}
@@ -45,14 +42,6 @@ func NewSocialMQ(base *RabbitMQ) (*SocialMQ, error) {
 }
 
 func (s *SocialMQ) Follow(ctx context.Context, followerID, vloggerID uint) error {
-	return s.publish(ctx, "follow", socialFollowRK, followerID, vloggerID)
-}
-
-func (s *SocialMQ) UnFollow(ctx context.Context, followerID, vloggerID uint) error {
-	return s.publish(ctx, "unfollow", socialUnfollowRK, followerID, vloggerID)
-}
-
-func (s *SocialMQ) publish(ctx context.Context, action, routingKey string, followerID, vloggerID uint) error {
 	if s == nil || s.ch == nil {
 		return errors.New("social mq is not initialized")
 	}
@@ -65,10 +54,10 @@ func (s *SocialMQ) publish(ctx context.Context, action, routingKey string, follo
 	}
 	evt := SocialEvent{
 		EventID:    id,
-		Action:     action,
+		Action:     "follow",
 		FollowerID: followerID,
 		VloggerID:  vloggerID,
 		OccurredAt: time.Now().UTC(),
 	}
-	return PublishJSON(ctx, s.ch, socialExchange, routingKey, evt)
+	return PublishJSON(ctx, s.ch, socialExchange, socialFollowRK, evt)
 }

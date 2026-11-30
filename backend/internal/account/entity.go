@@ -12,6 +12,7 @@ type Account struct {
 	RefreshTokenExpiresAt *time.Time `json:"-"`                                             // 登录或上次成功刷新起七天的期限；NULL 时禁止刷新
 	AvatarURL             string     `gorm:"type:varchar(512)" json:"avatar_url,omitempty"` // 头像图片的访问地址
 	Bio                   string     `gorm:"type:varchar(255)" json:"bio,omitempty"`        // 个人简介
+	FollowerCount         int64      `json:"-"`                                             // 在关注关系事务中维护的粉丝数
 }
 
 // CreateAccountRequest 注册请求。

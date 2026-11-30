@@ -26,11 +26,21 @@ func NewDB(dbcfg config.DatabaseConfig) (*gorm.DB, error) {
 }
 
 func AutoMigrate(db *gorm.DB) error {
-	return db.AutoMigrate(
+	if err := db.AutoMigrate(
 		&account.Account{}, &video.Video{}, &video.Like{}, &video.Comment{},
 		&social.Social{}, &video.OutboxMsg{}, &video.Tag{}, &video.VideoTag{},
 		&message.Message{}, &worker.Notification{},
-	)
+	); err != nil {
+		return err
+	}
+	// 新列在已有账号上为 NULL。只回填这些账号，重启时保留已维护的值。
+	return db.Exec(`
+		UPDATE accounts
+		SET follower_count = (
+			SELECT COUNT(*) FROM socials WHERE socials.vlogger_id = accounts.id
+		)
+		WHERE follower_count IS NULL
+	`).Error
 }
 
 func CloseDB(db *gorm.DB) error {

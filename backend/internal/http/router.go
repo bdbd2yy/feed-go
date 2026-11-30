@@ -128,7 +128,7 @@ func SetRouter(db *gorm.DB, cache *rediscache.Client, rmq *rabbitmq.RabbitMQ, fe
 		socialMQ = nil
 	}
 	socialRepository := social.NewSocialRepository(db)
-	socialService := social.NewSocialService(socialRepository, accountRepository, socialMQ, cache)
+	socialService := social.NewSocialService(socialRepository, accountRepository, socialMQ)
 	socialHandler := social.NewSocialHandler(socialService)
 	socialGroup := r.Group("/social")
 	protectedSocialGroup := socialGroup.Group("")
@@ -158,13 +158,12 @@ func SetRouter(db *gorm.DB, cache *rediscache.Client, rmq *rabbitmq.RabbitMQ, fe
 		}
 		videoCount, _ := videoRepository.CountByAuthor(c.Request.Context(), req.AccountID)
 		totalLikes, _ := videoRepository.TotalLikesByAuthor(c.Request.Context(), req.AccountID)
-		followerCount, _ := socialRepository.CountFollowers(c.Request.Context(), req.AccountID)
 		vloggerCount, _ := socialRepository.CountVloggers(c.Request.Context(), req.AccountID)
 
 		c.JSON(200, account.GetProfileResponse{
 			Account:    account.FindByIDResponse{ID: acc.ID, Username: acc.Username, AvatarURL: acc.AvatarURL, Bio: acc.Bio},
 			VideoCount: videoCount, TotalLikes: totalLikes,
-			FollowerCount: followerCount, VloggerCount: vloggerCount,
+			FollowerCount: acc.FollowerCount, VloggerCount: vloggerCount,
 		})
 	})
 	// feed
@@ -220,9 +219,6 @@ func SetRouter(db *gorm.DB, cache *rediscache.Client, rmq *rabbitmq.RabbitMQ, fe
 			}
 			if err := rabbitmq.DeclareTopic(notifCh, "comment.events", "notification.comment", "comment.publish"); err != nil {
 				log.Printf("notification comment topic init failed: %v", err)
-			}
-			if err := rabbitmq.DeclareTopic(notifCh, "social.events", "notification.social", "social.follow"); err != nil {
-				log.Printf("notification social topic init failed: %v", err)
 			}
 			notifCh.Close()
 		}

@@ -9,9 +9,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
+	"feedsystem_video_go/internal/account"
+	appdb "feedsystem_video_go/internal/db"
 	rediscache "feedsystem_video_go/internal/middleware/redis"
 	"feedsystem_video_go/internal/social"
 	"feedsystem_video_go/internal/video"
@@ -96,7 +99,7 @@ func openFollowingTestDB(t *testing.T) *gorm.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	if err := db.AutoMigrate(&video.Video{}, &video.Like{}, &social.Social{}); err != nil {
+	if err := db.AutoMigrate(&account.Account{}, &video.Video{}, &video.Like{}, &social.Social{}); err != nil {
 		t.Fatal(err)
 	}
 	// Preserve sub-millisecond precision to exercise JSON cursor round-trips.
@@ -104,6 +107,87 @@ func openFollowingTestDB(t *testing.T) *gorm.DB {
 		t.Fatal(err)
 	}
 	return db
+}
+
+func seedFollowingRelations(t *testing.T, db *gorm.DB, relations []social.Social) {
+	t.Helper()
+	accounts := []account.Account{
+		{ID: 1, Username: "author-1"}, {ID: 2, Username: "author-2"},
+		{ID: 7, Username: "viewer-7"}, {ID: 8, Username: "viewer-8"},
+	}
+	if err := db.Create(&accounts).Error; err != nil {
+		t.Fatal(err)
+	}
+	repo := social.NewSocialRepository(db)
+	for _, relation := range relations {
+		if err := repo.Follow(context.Background(), &relation); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestFollowingCounterBackfillAndWritesMySQL(t *testing.T) {
+	db := openFollowingTestDB(t)
+	if err := db.Exec("ALTER TABLE accounts DROP COLUMN follower_count").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO accounts(id, username) VALUES (1, 'author'), (7, 'viewer'), (8, 'viewer2')").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&social.Social{FollowerID: 7, VloggerID: 1}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := appdb.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	repo := social.NewSocialRepository(db)
+	checkCount := func(want int64) {
+		t.Helper()
+		got, err := repo.CountFollowers(ctx, 1)
+		if err != nil || got != want {
+			t.Fatalf("followers = %d, want %d, err = %v", got, want, err)
+		}
+	}
+	checkCount(1)
+	original := &social.Social{FollowerID: 7, VloggerID: 1}
+	if err := repo.Follow(ctx, original); err == nil {
+		t.Fatal("duplicate follow succeeded")
+	}
+	checkCount(1)
+
+	missing := &social.Social{FollowerID: 7, VloggerID: 999}
+	if err := repo.Follow(ctx, missing); err == nil {
+		t.Fatal("follow with missing counter succeeded")
+	}
+	if exists, err := repo.IsFollowed(ctx, missing); err != nil || exists {
+		t.Fatalf("relationship persisted after failed counter update: %t %v", exists, err)
+	}
+
+	second := &social.Social{FollowerID: 8, VloggerID: 1}
+	if err := repo.Follow(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	checkCount(2)
+	var calls sync.WaitGroup
+	for range 2 {
+		calls.Add(1)
+		go func() {
+			defer calls.Done()
+			if err := repo.Unfollow(ctx, second); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	calls.Wait()
+	if err := appdb.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	checkCount(1)
+	authors, err := NewFeedRepository(db).ListFollowingAuthors(ctx, 7)
+	if err != nil || len(authors) != 1 || authors[0].ID != 1 || authors[0].FollowerCount != 1 {
+		t.Fatalf("following authors = %+v, err = %v", authors, err)
+	}
 }
 
 func TestFollowingPaginationMySQL(t *testing.T) {
@@ -120,9 +204,7 @@ func TestFollowingPaginationMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	relations := []social.Social{{FollowerID: 7, VloggerID: 1}, {FollowerID: 7, VloggerID: 2}}
-	if err := db.Create(&relations).Error; err != nil {
-		t.Fatal(err)
-	}
+	seedFollowingRelations(t, db, relations)
 	h := NewFeedHandler(NewFeedService(NewFeedRepository(db), video.NewLikeRepository(db), nil))
 	for _, limit := range []int{1, 2, 4, 10} {
 		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
@@ -169,7 +251,7 @@ func TestFollowingPaginationMySQL(t *testing.T) {
 		t.Fatalf("no-follow viewer: rows=%v err=%v", rows, err)
 	}
 	svc := h.service
-	if err := db.Where("follower_id = ? AND vlogger_id = ?", 7, 1).Delete(&social.Social{}).Error; err != nil {
+	if err := social.NewSocialRepository(db).Unfollow(context.Background(), &social.Social{FollowerID: 7, VloggerID: 1}); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := svc.ListByFollowing(context.Background(), 10, nil, 7)
@@ -214,9 +296,7 @@ func TestFollowingRequestTriggersOrdinaryInboxRebuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	relations := []social.Social{{FollowerID: 7, VloggerID: 1}, {FollowerID: 7, VloggerID: 2}, {FollowerID: 8, VloggerID: 2}}
-	if err := db.Create(&relations).Error; err != nil {
-		t.Fatal(err)
-	}
+	seedFollowingRelations(t, db, relations)
 	svc := NewFeedService(NewFeedRepository(db), video.NewLikeRepository(db), cache, 2)
 	resp, err := svc.ListByFollowing(context.Background(), 10, nil, 7)
 	if err != nil || len(resp.VideoList) != 2 {
@@ -261,9 +341,7 @@ func TestHybridFollowingMatchesDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	relations := []social.Social{{FollowerID: 7, VloggerID: 1}, {FollowerID: 7, VloggerID: 2}, {FollowerID: 8, VloggerID: 2}}
-	if err := db.Create(&relations).Error; err != nil {
-		t.Fatal(err)
-	}
+	seedFollowingRelations(t, db, relations)
 	svc := NewFeedService(NewFeedRepository(db), video.NewLikeRepository(db), cache, 2)
 	key := cache.Key("feed:inbox:%d", 7)
 	token, ok, err := cache.BeginInboxRebuild(context.Background(), key, time.Second)
@@ -314,7 +392,7 @@ func TestHybridFollowingMatchesDatabase(t *testing.T) {
 		t.Fatal("big V outbox not cache-readable")
 	}
 	// 关系变化后 scope 不匹配，必须回源，不能返回旧作者的缓存。
-	if err := db.Where("follower_id = ? AND vlogger_id = ?", 7, 1).Delete(&social.Social{}).Error; err != nil {
+	if err := social.NewSocialRepository(db).Unfollow(context.Background(), &social.Social{FollowerID: 7, VloggerID: 1}); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := svc.followingCandidates(context.Background(), 7, 3, nil)

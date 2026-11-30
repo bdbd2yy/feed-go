@@ -127,11 +127,10 @@ func (repo *FeedRepository) ListVideoIndexesByAuthors(ctx context.Context, autho
 
 // ListFollowingAuthors 只查询关注作者及粉丝数，不在仓储层决定大 V 分类。
 func (repo *FeedRepository) ListFollowingAuthors(ctx context.Context, viewer uint) ([]FollowingAuthor, error) {
-	counts := repo.db.WithContext(ctx).Model(&social.Social{}).Select("vlogger_id, COUNT(*) AS follower_count").Group("vlogger_id")
 	var authors []FollowingAuthor
 	err := repo.db.WithContext(ctx).Model(&social.Social{}).
-		Select("socials.vlogger_id AS id, counts.follower_count").
-		Joins("JOIN (?) AS counts ON counts.vlogger_id = socials.vlogger_id", counts).
+		Select("socials.vlogger_id AS id, accounts.follower_count").
+		Joins("JOIN accounts ON accounts.id = socials.vlogger_id").
 		Where("socials.follower_id = ?", viewer).Order("socials.vlogger_id ASC").Scan(&authors).Error
 	return authors, err
 }
