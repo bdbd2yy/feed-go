@@ -60,8 +60,16 @@ func TestFanoutRoutingAndTTL(t *testing.T) {
 			w.repo = repo
 			w.capacity = 2
 			inbox := cache.Key("feed:inbox:%d", 7)
-			if err := cache.AppendFollowingIndex(ctx, inbox, rediscache.FollowingMember(repo.v.CreateTime.Add(-time.Hour), 1), 2, time.Hour, false); err != nil {
-				t.Fatal(err)
+			outbox := cache.Key("feed:user_videos:%d", 1)
+			old := rediscache.FollowingMember(repo.v.CreateTime.Add(-time.Hour), 1)
+			for _, key := range []string{inbox, outbox} {
+				token, ok, err := cache.BeginInboxRebuild(ctx, key, time.Second)
+				if err != nil || !ok {
+					t.Fatalf("begin rebuild: ok=%v err=%v", ok, err)
+				}
+				if ok, err := cache.FinishInboxRebuild(ctx, key, token, []string{old}, 2, time.Hour); err != nil || !ok {
+					t.Fatalf("finish rebuild: ok=%v err=%v", ok, err)
+				}
 			}
 			mr.FastForward(time.Minute)
 			before := mr.TTL(inbox)
@@ -71,20 +79,23 @@ func TestFanoutRoutingAndTTL(t *testing.T) {
 				}
 			}
 			member := rediscache.FollowingMember(repo.v.CreateTime, 101)
-			out, err := raw.ZRevRange(ctx, cache.Key("feed:user_videos:%d", 1), 0, -1).Result()
+			out, err := raw.ZRevRange(ctx, outbox, 0, -1).Result()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(out, []string{member}) {
+			if !reflect.DeepEqual(out, []string{member, old}) {
 				t.Fatalf("outbox=%v", out)
 			}
-			n, _ := raw.ZCard(ctx, inbox).Result()
-			want := int64(2)
-			if big {
-				want = 1
+			got, err := raw.ZRevRange(ctx, inbox, 0, -1).Result()
+			want := []string{old}
+			if !big {
+				want = []string{member, old}
 			}
-			if n != want {
-				t.Fatalf("inbox count=%d want=%d", n, want)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("inbox=%v want=%v err=%v", got, want, err)
+			}
+			if ready, err := raw.Get(ctx, inbox+":ready").Result(); err != nil || ready != old {
+				t.Fatalf("inbox ready=%q err=%v", ready, err)
 			}
 			if mr.TTL(inbox) != before {
 				t.Fatal("publishing extended reader inactivity TTL")
@@ -95,14 +106,14 @@ func TestFanoutRoutingAndTTL(t *testing.T) {
 			if big && repo.pages != 0 {
 				t.Fatal("big V enumerated followers")
 			}
-			if ttl := mr.TTL(cache.Key("feed:user_videos:%d", 1)); ttl != w.ttl {
+			if ttl := mr.TTL(outbox); ttl != before {
 				t.Fatalf("outbox TTL=%s", ttl)
 			}
 		})
 	}
 }
 
-func TestFanoutPartialFailureAndReplay(t *testing.T) {
+func TestFanoutPartialFailureAndReplayWithEmptyInboxes(t *testing.T) {
 	ctx := context.Background()
 	mr := miniredis.RunT(t)
 	raw := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
@@ -112,9 +123,10 @@ func TestFanoutPartialFailureAndReplay(t *testing.T) {
 	for i := uint(1); i <= 201; i++ {
 		repo.followers = append(repo.followers, i)
 	}
-	// Only two active inboxes are needed to exercise both follower batches.
-	for _, id := range []uint{1, 201} {
-		if err := cache.AppendFollowingIndex(ctx, cache.Key("feed:inbox:%d", id), "old", 1000, time.Hour, false); err != nil {
+	first := cache.Key("feed:inbox:%d", 1)
+	last := cache.Key("feed:inbox:%d", 201)
+	for _, key := range []string{first, last} {
+		if err := raw.Set(ctx, key+":ready", "empty", time.Hour).Err(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -123,14 +135,16 @@ func TestFanoutPartialFailureAndReplay(t *testing.T) {
 	if err := w.ProcessVideo(ctx, 9); err == nil {
 		t.Fatal("partial batch failure must propagate for Nack")
 	}
+	if mr.Exists(first+":ready") || !mr.Exists(last+":ready") {
+		t.Fatal("only the completed batch should have cleared its empty marker")
+	}
 	repo.failAfter = 0
 	if err := w.ProcessVideo(ctx, 9); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []uint{1, 201} {
-		n, err := raw.ZCard(ctx, cache.Key("feed:inbox:%d", id)).Result()
-		if err != nil || n != 2 {
-			t.Fatalf("reader %d replay count=%d err=%v", id, n, err)
+	for _, key := range []string{first, last} {
+		if mr.Exists(key) || mr.Exists(key+":ready") {
+			t.Fatalf("replay left inbox data or ready marker for %s", key)
 		}
 	}
 	repo.err = gorm.ErrRecordNotFound

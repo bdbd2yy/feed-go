@@ -34,42 +34,36 @@ func (c *Client) FollowingIndexPage(ctx context.Context, key, before string, lim
 }
 
 const appendFollowingLua = `
-do
- if redis.call('EXISTS', KEYS[2]) == 1 then
-  redis.call('ZADD', KEYS[3], 0, ARGV[1])
-  redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -tonumber(ARGV[2])-1)
-  redis.call('PEXPIRE', KEYS[3], redis.call('PTTL', KEYS[2]))
- end
- redis.call('DEL', KEYS[4])
+if redis.call('EXISTS', KEYS[1]) == 1 then
+ redis.call('ZADD', KEYS[2], 0, ARGV[1])
+ redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -tonumber(ARGV[2])-1)
+ redis.call('PEXPIRE', KEYS[2], redis.call('PTTL', KEYS[1]))
 end
-if ARGV[4] == '1' and redis.call('EXISTS', KEYS[1]) == 0 then
- return 0
-end
-redis.call('ZADD', KEYS[1], 0, ARGV[1])
-redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -tonumber(ARGV[2])-1)
-if ARGV[4] == '0' then
- redis.call('PEXPIRE', KEYS[1], ARGV[3])
+local ready = redis.call('GET', KEYS[3])
+if ready == 'empty' then
+ redis.call('DEL', KEYS[3])
+elseif ready and redis.call('EXISTS', KEYS[4]) == 1 then
+ redis.call('ZADD', KEYS[4], 0, ARGV[1])
+ redis.call('ZREMRANGEBYRANK', KEYS[4], 0, -tonumber(ARGV[2])-1)
 end
 return 1
 `
 
 var appendFollowingScript = goredis.NewScript(appendFollowingLua)
 
-// AppendFollowingIndex 原子地追加与裁剪索引。existingOnly 用于 inbox：
-// 缺失时不创建，已有时保留原 TTL，避免发布事件持续续期闲置用户的缓存。
-// 作者发件箱允许创建并续期。此方法不声明索引已完整或重建已完成。
-func (c *Client) AppendFollowingIndex(ctx context.Context, key, member string, capacity int, ttl time.Duration, existingOnly bool) error {
+// AppendFollowingIndex 增量更新已就绪的索引，重建期间也把增量写入临时区。
+func (c *Client) AppendFollowingIndex(ctx context.Context, key, member string, capacity int) error {
 	if c == nil || c.rdb == nil {
 		return errors.New("redis client not initialized")
 	}
-	if capacity <= 0 || ttl < time.Millisecond {
-		return errors.New("invalid following index bounds")
+	if capacity <= 0 {
+		return errors.New("invalid following index capacity")
 	}
-	mode := "0"
-	if existingOnly {
-		mode = "1"
-	}
-	return appendFollowingScript.Run(ctx, c.rdb, []string{key, key + ":building", key + ":buffer", key + ":ready"}, member, capacity, ttl.Milliseconds(), mode).Err()
+	return appendFollowingScript.Run(ctx, c.rdb, followingAppendKeys(key), member, capacity).Err()
+}
+
+func followingAppendKeys(key string) []string {
+	return []string{key + ":building", key + ":buffer", key + ":ready", key}
 }
 
 // 重建租约与临时增量区共用固定后缀。所有切换与发布路由均由 Lua 原子协调。
@@ -141,22 +135,23 @@ return 1
 	return n == 1, err
 }
 
-// AppendFollowingBatch 使用 Pipeline 批量发送独立 Lua 命令，不是 Redis 事务。
+// AppendFollowingInboxes 更新已就绪的收件箱并保留其 TTL。
+// 重建期间仍保存增量；已标记为空的窗口收到新作品后交由读侧重建。
+// Pipeline 批量发送独立 Lua 命令，任一命令失败时，其余命令可能已成功。
 // 直接 EVAL 避免 Pipeline 中 Script.Run 的 NOSCRIPT 回退无法在执行前判断。
-// 任一命令失败整批返回错误，调用方允许从头重试；其余命令可能已成功。
-func (c *Client) AppendFollowingBatch(ctx context.Context, keys []string, member string, capacity int, ttl time.Duration) error {
+func (c *Client) AppendFollowingInboxes(ctx context.Context, keys []string, member string, capacity int) error {
 	if c == nil || c.rdb == nil {
 		return errors.New("redis client not initialized")
 	}
-	if capacity <= 0 || ttl < time.Millisecond {
-		return errors.New("invalid following index bounds")
+	if capacity <= 0 {
+		return errors.New("invalid following index capacity")
 	}
 	if len(keys) == 0 {
 		return nil
 	}
 	_, err := c.rdb.Pipelined(ctx, func(pipe goredis.Pipeliner) error {
 		for _, key := range keys {
-			pipe.Eval(ctx, appendFollowingLua, []string{key, key + ":building", key + ":buffer", key + ":ready"}, member, capacity, ttl.Milliseconds(), "1")
+			pipe.Eval(ctx, appendFollowingLua, followingAppendKeys(key), member, capacity)
 		}
 		return nil
 	})

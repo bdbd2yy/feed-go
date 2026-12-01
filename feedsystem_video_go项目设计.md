@@ -192,13 +192,13 @@ MySQL 是核心持久化依赖。API 在启动时探测 Redis，失败则关闭�
 
 ### 关注流：推拉结合与完整性边界
 
-为减少高粉作者发布时逐粉丝写入带来的写放大，关注流采用普通作者推送、大 V 拉取、读取时归并的设计。Redis 只保存近期候选索引，MySQL 保存完整数据，负责历史翻页与缓存不完整时的有界回源。
+普通作者发布时增量更新已就绪的粉丝收件箱，大 V 发布时只更新已就绪的作者作品索引，省去逐粉丝操作。读取时归并普通作者收件箱与各大 V 作品列表。Redis 保存近期候选索引，MySQL 保存完整数据，负责历史翻页与缓存不完整时的有界回源。
 
 关注流展示当前关注作者的历史作品，按 `create_time DESC,id DESC` 排序。普通作者指粉丝数低于阈值的作者，大 V 指达到阈值的作者；阈值由 `feed.big_v_threshold` 配置，环境变量 `FEED_BIG_V_THRESHOLD` 可覆盖，默认 10000。
 
 发布视频时，数据库事务写入视频、标签关系与 Outbox。API 内的 OutboxPoller 分别向时间线和关注流分发交换机投递，两路均收到 broker confirm 后才删除 Outbox；任一路失败会保留记录并重投，两路之间没有分布式事务。
 
-FanoutConsumer 使用独立 channel/queue，避免粉丝分发阻塞全局时间线消费。FanoutWorker 从 MySQL 读取作者与原始发布时间，为所有作者维护作品索引；普通作者按粉丝 ID 每批 100 人写入已存在的 inbox，大 V 跳过逐粉丝写入。索引最多保留 1000 条，TTL 为 7 天；发布不为缺失 inbox 创建缓存，也不延长已有 inbox 的 TTL，访问请求负责续期及触发重建。
+FanoutConsumer 使用独立 channel/queue，避免粉丝分发阻塞全局时间线消费。FanoutWorker 从 MySQL 读取作者与原始发布时间，先尝试更新作者发件箱。普通作者还会每批处理 100 个粉丝，大 V 跳过逐粉丝操作。两种索引共用 Lua 规则，向已就绪的主索引追加并裁剪，保留 `:ready` 和原 TTL，重建期间也把增量写入 `:buffer`。读侧负责回填，并在访问时为粉丝收件箱续期。异步分发期间，已就绪的索引可能暂时缺少最新作品。主索引最多保留 1000 条，回填时设置 7 天 TTL。
 
 读取时，将普通作者 inbox 与各大 V 作品列表按复合顺序进行堆归并，并按视频 ID 去重。缓存必须具有 `:ready` 标记、匹配当前作者集合的 `:scope`，且在游标之后能覆盖 `limit+1` 条候选；读取还会校验实体、作者与发布时间。不满足条件则该来源回源 MySQL；关注的大 V 超过 16 位时直接走单条关注关系 SQL。公共视频信息与查看者状态分离，返回前批量查询当前用户的 `is_liked`，不缓存含个人点赞状态的整页结果。
 
@@ -224,7 +224,7 @@ FanoutConsumer 使用独立 channel/queue，避免粉丝分发阻塞全局时间
 | 分片上传索引            | STRING   | `chunk_upload_hash:<accountID>:<fileHash>`        | `uploadID`                        | 24h           | 同一用户同一文件 hash 可复用上传会话。                        |
 | Feed 全局时间线         | ZSET     | `feed:global_timeline`                            | member=`videoID` score=`createTime(ms)` | 常驻/修剪 | Outbox + TimelineConsumer 写入；保留最近约 1000 条热数据。    |
 | 关注流收件箱 | ZSET | `feed:inbox:<viewerID>` | 固定宽度 UTC 时间 + 补零视频 ID，score=0 | 7d，访问续期 | 普通作者候选索引，最多 1000 条；不存个人点赞状态。 |
-| 作者作品索引 | ZSET | `feed:user_videos:<authorID>` | 同收件箱 member 格式 | 7d，发布续期 | 所有作者维护，读取时用于大 V 拉取。 |
+| 作者作品索引 | ZSET | `feed:user_videos:<authorID>` | 同收件箱 member 格式 | 7d，首页回填时设定 | 已就绪时增量更新，读取时用于大 V 拉取。 |
 | 关注流索引元数据 | STRING / ZSET | 索引 key 后缀 `:ready`、`:scope`、`:building`、`:buffer` | 窗口下界、作者集合、重建租约、期间新增索引 | ready/scope 为 7d；building/buffer 随租约 | 元数据与候选共同校验，缓存不足时回源，不以缓存尾部判断历史结束。 |
 | 视频实体缓存 | STRING | `video:entity:<videoID>` | 公共 `Video`（JSON） | Feed 回填 1h；详情回填 5m | 两入口共用 key；Feed L1 本地缓存显式写入 TTL 5s，L2 Redis，L3 MySQL；详情用 2s 租约锁协调回填。 |
 | 实时热榜窗              | ZSET     | `hot:video:1m:<yyyyMMddHHmm>`                     | member=`videoID` score=`热度增量` | 2h            | **滚动窗口**：按分钟分桶写入；用 `ZINCRBY` 更新热度，减少单 Key 竞争。 |

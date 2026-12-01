@@ -8,7 +8,6 @@ import (
 	"feedsystem_video_go/internal/social"
 	"feedsystem_video_go/internal/video"
 	"fmt"
-	"time"
 
 	"gorm.io/gorm"
 )
@@ -41,18 +40,17 @@ type FanoutWorker struct {
 	cache         *rediscache.Client
 	bigVThreshold int64
 	capacity      int
-	ttl           time.Duration
 }
 
 func NewFanoutWorker(db *gorm.DB, cache *rediscache.Client, threshold int64) *FanoutWorker {
 	if threshold <= 0 {
 		threshold = config.DefaultBigVThreshold
 	}
-	return &FanoutWorker{repo: fanoutDB{db}, cache: cache, bigVThreshold: threshold, capacity: 1000, ttl: 7 * 24 * time.Hour}
+	return &FanoutWorker{repo: fanoutDB{db}, cache: cache, bigVThreshold: threshold, capacity: 1000}
 }
 
 // ProcessVideo 使用数据库的作者和原始发布时间，不使用事件的毫秒时间重建精度。
-// 部分粉丝写入后失败会整体重试；稳定 member 的 ZADD 使已成功部分保持状态幂等。
+// 部分粉丝操作失败后会整体重试；使用稳定 member 追加增量使重复投递不会产生重复索引。
 func (w *FanoutWorker) ProcessVideo(ctx context.Context, id uint) error {
 	if id == 0 {
 		return fmt.Errorf("video ID is required")
@@ -65,7 +63,7 @@ func (w *FanoutWorker) ProcessVideo(ctx context.Context, id uint) error {
 		return err
 	}
 	member := rediscache.FollowingMember(v.CreateTime, v.ID)
-	if err := w.cache.AppendFollowingIndex(ctx, w.cache.Key("feed:user_videos:%d", v.AuthorID), member, w.capacity, w.ttl, false); err != nil {
+	if err := w.cache.AppendFollowingIndex(ctx, w.cache.Key("feed:user_videos:%d", v.AuthorID), member, w.capacity); err != nil {
 		return err
 	}
 	count, err := w.repo.followerCount(ctx, v.AuthorID)
@@ -86,7 +84,7 @@ func (w *FanoutWorker) ProcessVideo(ctx context.Context, id uint) error {
 		for i, follower := range followers {
 			keys[i] = w.cache.Key("feed:inbox:%d", follower)
 		}
-		if err := w.cache.AppendFollowingBatch(ctx, keys, member, w.capacity, w.ttl); err != nil {
+		if err := w.cache.AppendFollowingInboxes(ctx, keys, member, w.capacity); err != nil {
 			return err
 		}
 		if len(followers) < batchSize {
